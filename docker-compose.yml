@@ -1,0 +1,34 @@
+name: veridion
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: veridion-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: veridion
+      TZ: Europe/London
+    ports:
+      - "5433:5432"
+    volumes:
+      - veridion_pgdata:/var/lib/postgresql/data
+    networks:
+      veridion_net:
+        aliases:
+          - db
+          - postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d veridion"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+networks:
+  veridion_net:
+    name: veridion_net
+    driver: bridge
+
+volumes:
+  veridion_pgdata:
+    name: veridion_pgdata

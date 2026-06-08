@@ -1,0 +1,386 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Looking for ways to speed up your queries, or scale easily with your serverless or edge functions?
+// Try Prisma Accelerate: https://pris.ly/cli/accelerate-init
+
+// npx prisma dev
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- Enums ----------
+
+enum UserStatus {
+  PENDING_EMAIL
+  ACTIVE
+  DISABLED
+}
+
+enum MembershipStatus {
+  ACTIVE
+  INVITED
+  SUSPENDED
+  REMOVED
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  SENT
+  FAILED
+}
+
+// Opcional: você pode manter AuditAction como String em vez de enum.
+// Enum ajuda a padronizar, mas pode ficar grande. Aqui vai um set inicial.
+enum AuditAction {
+  USER_REGISTERED
+  EMAIL_VERIFIED
+  LOGIN_SUCCESS
+  LOGIN_FAILED
+  LOGOUT
+  LOGOUT_ALL
+  TOKEN_REFRESHED
+  REFRESH_REJECTED
+  PASSWORD_RESET_REQUESTED
+  PASSWORD_RESET_COMPLETED
+
+  ORG_CREATED
+  ORG_UPDATED
+
+  INVITE_SENT
+  INVITE_ACCEPTED
+  INVITE_REVOKED
+
+  ROLE_CREATED
+  ROLE_UPDATED
+  ROLE_DELETED
+  ROLE_ASSIGNED
+  ROLE_PERMISSIONS_UPDATED
+
+  MEMBER_SUSPENDED
+  MEMBER_REACTIVATED
+  MEMBER_REMOVED
+  MEMBER_LEFT
+
+  WEBHOOK_CREATED
+  WEBHOOK_UPDATED
+  WEBHOOK_DELETED
+}
+
+enum SystemRole {
+  SUPER_ADMIN // para administração global do sistema
+  USER // para os clientes do sistema
+}
+
+// ---------- Core: Identity + Multi-tenant ----------
+
+model User {
+  id                  String                   @id @default(uuid())
+  email               String                   @unique
+  passwordHash        String
+  status              UserStatus               @default(PENDING_EMAIL)
+  createdAt           DateTime                 @default(now())
+  updatedAt           DateTime                 @updatedAt
+  systemRole          SystemRole               @default(USER)
+  // Relations
+  memberships         Membership[]
+  sessions            Session[]
+  emailVerification   EmailVerificationToken[]
+  passwordResetTokens PasswordResetToken[]
+
+  // audit: user can be actor and creator of invites
+  auditLogsAsActor AuditLog[]  @relation("AuditActor")
+  invitesCreated   OrgInvite[] @relation("InviteCreator")
+
+  notifications Notification[]
+
+  @@index([email])
+  @@map("users")
+}
+
+model Organization {
+  id        String   @id @default(uuid())
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  memberships   Membership[]
+  roles         Role[]
+  invites       OrgInvite[]
+  auditLogs     AuditLog[]
+  webhooks      WebhookEndpoint[]
+  notifications Notification[]
+  outboxEvents  OutboxEvent[]
+
+  // ✅ FIX: lado oposto da relação Session.org
+  sessions Session[]
+
+  @@index([name])
+  @@map("organizations")
+}
+
+model Membership {
+  id        String           @id @default(uuid())
+  userId    String
+  orgId     String
+  roleId    String
+  status    MembershipStatus @default(ACTIVE)
+  createdAt DateTime         @default(now())
+  updatedAt DateTime         @updatedAt
+
+  // Relations
+  user User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  org  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  role Role         @relation(fields: [roleId], references: [id], onDelete: Restrict)
+
+  @@unique([orgId, userId])
+  @@index([userId])
+  @@index([orgId])
+  @@index([roleId])
+  @@map("memberships")
+}
+
+// ---------- RBAC ----------
+
+model Permission {
+  id          String   @id @default(uuid())
+  key         String   @unique
+  description String?
+  createdAt   DateTime @default(now())
+
+  rolePermissions RolePermission[]
+
+  @@index([key])
+  @@map("permissions")
+}
+
+model Role {
+  id        String   @id @default(uuid())
+  orgId     String
+  name      String
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  org         Organization     @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  memberships Membership[]
+  permissions RolePermission[]
+  invites     OrgInvite[]
+
+  @@unique([orgId, name])
+  @@index([orgId])
+  @@map("roles")
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  createdAt    DateTime @default(now())
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@index([permissionId])
+  @@map("role_permissions")
+}
+
+// ---------- Auth: Sessions + Tokens ----------
+
+model Session {
+  id               String  @id @default(uuid())
+  userId           String
+  // Se você quiser sessões “scoped” por organização, mantenha orgId. Caso contrário, deixe nullable.
+  orgId            String?
+  refreshTokenHash String
+
+  ip        String?
+  userAgent String?
+
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  user User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  org  Organization? @relation(fields: [orgId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([orgId])
+  @@index([expiresAt])
+  @@index([revokedAt])
+  @@map("sessions")
+}
+
+model EmailVerificationToken {
+  id        String    @id @default(uuid())
+  userId    String
+  tokenHash String
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([tokenHash])
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("email_verification_tokens")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid())
+  userId    String
+  tokenHash String
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([tokenHash])
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("password_reset_tokens")
+}
+
+// ---------- Onboarding: Invites ----------
+
+model OrgInvite {
+  id         String    @id @default(uuid())
+  orgId      String
+  email      String
+  roleId     String
+  tokenHash  String
+  expiresAt  DateTime
+  acceptedAt DateTime?
+  revokedAt  DateTime?
+
+  createdByUserId String
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  org     Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  role    Role         @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  creator User         @relation("InviteCreator", fields: [createdByUserId], references: [id], onDelete: Restrict)
+
+  @@unique([tokenHash])
+  // Observação:
+  // Essa unique abaixo pode ser problemática no Postgres quando acceptedAt é NULL (pode permitir duplicados).
+  // Eu deixei como estava no seu schema original, mas recomendo remover e tratar "convite pendente" via índice composto
+  // e lógica de negócio. Se quiser robustez, remova esta linha:
+  @@unique([orgId, email, acceptedAt])
+  @@index([orgId])
+  @@index([email])
+  @@index([expiresAt])
+  @@index([acceptedAt])
+  @@map("org_invites")
+}
+
+// ---------- Governance: Audit Logs ----------
+
+model AuditLog {
+  id          String @id @default(uuid())
+  orgId       String
+  actorUserId String
+
+  action     AuditAction
+  targetType String?
+  targetId   String?
+  metadata   Json?
+
+  ip        String?
+  userAgent String?
+
+  createdAt DateTime @default(now())
+
+  org   Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  actor User         @relation("AuditActor", fields: [actorUserId], references: [id], onDelete: Restrict)
+
+  @@index([orgId, createdAt])
+  @@index([actorUserId, createdAt])
+  @@index([action, createdAt])
+  @@map("audit_logs")
+}
+
+// ---------- Notifications (in-app) + Webhooks ----------
+
+model Notification {
+  id        String             @id @default(uuid())
+  orgId     String
+  userId    String?
+  type      String
+  payload   Json
+  status    NotificationStatus @default(PENDING)
+  readAt    DateTime?
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @updatedAt
+
+  org  Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  user User?        @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([orgId, createdAt])
+  @@index([userId, readAt])
+  @@index([status])
+  @@map("notifications")
+}
+
+model WebhookEndpoint {
+  id      String   @id @default(uuid())
+  orgId   String
+  url     String
+  secret  String
+  enabled Boolean  @default(true)
+  events  String[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([enabled])
+  @@map("webhook_endpoints")
+}
+
+// ---------- Outbox (eventos confiáveis) ----------
+
+model OutboxEvent {
+  id      String       @id @default(uuid())
+  orgId   String
+  type    String
+  payload Json
+  status  OutboxStatus @default(PENDING)
+
+  attempts  Int     @default(0)
+  lastError String?
+
+  availableAt DateTime  @default(now())
+  processedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  org Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, createdAt])
+  @@index([status, availableAt])
+  @@index([type, createdAt])
+  @@map("outbox_events")
+}
